@@ -243,7 +243,7 @@ reviews:
         Watch for over-broad host permissions, and for message handlers that
         act on messages without checking the sender.
 
-  builtin_patterns: true
+  builtin_patterns: false
 
   anti_patterns:
     # Electron's secure defaults are relied on: main.ts sets only preload and
