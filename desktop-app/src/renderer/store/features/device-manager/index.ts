@@ -1,5 +1,6 @@
 import {createSlice, PayloadAction} from '@reduxjs/toolkit';
 import {getDevicesMap, Device} from 'common/deviceList';
+import {DEFAULT_PROFILE_ID} from 'common/profiles';
 import type {RootState} from '../..';
 import {sanitizeSuites} from './utils';
 
@@ -11,6 +12,11 @@ export interface PreviewSuite {
   id: string;
   name: string;
   devices: string[];
+  /**
+   * deviceId -> profileId. A device with no entry uses the default profile, so
+   * suites saved before profiles existed keep working untouched.
+   */
+  deviceProfiles?: Record<string, string>;
 }
 
 export type PreviewSuites = PreviewSuite[];
@@ -90,6 +96,65 @@ export const deviceManagerSlice = createSlice({
       state.activeSuite = suites[0].id;
       window.electron.store.set('deviceManager.previewSuites', suites);
     },
+    setDeviceProfile(
+      state,
+      action: PayloadAction<{suite: string; deviceId: string; profileId: string}>
+    ) {
+      const {suite, deviceId, profileId} = action.payload;
+      const suites: PreviewSuites = window.electron.store.get('deviceManager.previewSuites');
+      const suiteIndex = suites.findIndex((s) => s.id === suite);
+      if (suiteIndex === -1) {
+        return;
+      }
+
+      const deviceProfiles = {...(suites[suiteIndex].deviceProfiles ?? {})};
+
+      if (profileId === DEFAULT_PROFILE_ID) {
+        // Storing the default assignment explicitly would be redundant: an
+        // absent entry already resolves to the default profile.
+        delete deviceProfiles[deviceId];
+      } else {
+        deviceProfiles[deviceId] = profileId;
+      }
+
+      const updatedSuites = suites.map((s, index) =>
+        index === suiteIndex ? {...s, deviceProfiles} : s
+      );
+
+      state.suites = updatedSuites;
+      window.electron.store.set('deviceManager.previewSuites', updatedSuites);
+    },
+    removeProfileAssignments(state, action: PayloadAction<string>) {
+      const profileId = action.payload;
+      const suites: PreviewSuites = window.electron.store.get('deviceManager.previewSuites');
+      let changed = false;
+
+      const updatedSuites = suites.map((suite) => {
+        if (suite.deviceProfiles == null) {
+          return suite;
+        }
+
+        const remaining = Object.fromEntries(
+          Object.entries(suite.deviceProfiles).filter(
+            ([, assignedProfile]) => assignedProfile !== profileId
+          )
+        );
+
+        if (Object.keys(remaining).length === Object.keys(suite.deviceProfiles).length) {
+          return suite;
+        }
+
+        changed = true;
+        return {...suite, deviceProfiles: remaining};
+      });
+
+      if (!changed) {
+        return;
+      }
+
+      state.suites = updatedSuites;
+      window.electron.store.set('deviceManager.previewSuites', updatedSuites);
+    },
     deleteAllSuites(state) {
       const defaultSuites = {
         id: 'default',
@@ -111,6 +176,8 @@ export const {
   addSuite,
   addSuites,
   deleteSuite,
+  setDeviceProfile,
+  removeProfileAssignments,
   deleteAllSuites,
 } = deviceManagerSlice.actions;
 
@@ -120,5 +187,12 @@ export const selectActiveSuite = (state: RootState): PreviewSuite => {
   const {activeSuite, suites} = state.deviceManager;
   return suites.find((suite) => suite.id === activeSuite) ?? suites[0];
 };
+
+/**
+ * The profile a device is assigned to in the active suite. Devices with no
+ * assignment use the default profile.
+ */
+export const selectDeviceProfileId = (deviceId: string) => (state: RootState) =>
+  selectActiveSuite(state)?.deviceProfiles?.[deviceId] ?? DEFAULT_PROFILE_ID;
 
 export default deviceManagerSlice.reducer;
