@@ -29,6 +29,8 @@ import {initWebviewStorageManagerHandlers} from './webview-storage-manager';
 import {initNativeFunctionHandlers} from './native-functions';
 import {WebPermissionHandlers} from './web-permissions';
 import {initHttpBasicAuthHandlers} from './http-basic-auth';
+import {initSessionHandlers} from './session-handlers';
+import {initProfileRegistryHandlers} from './session-handlers/profile-registry';
 import {initAppMetaHandlers} from './app-meta';
 import {openUrl} from './protocol-handler';
 import {AppUpdater} from './app-updater';
@@ -54,6 +56,7 @@ initWebviewContextMenu();
 initScreenshotHandlers();
 initWebviewStorageManagerHandlers();
 initNativeFunctionHandlers();
+initProfileRegistryHandlers();
 
 if (process.env.NODE_ENV === 'production') {
   const sourceMapSupport = require('source-map-support');
@@ -145,26 +148,9 @@ const createWindow = async () => {
   initHttpBasicAuthHandlers(mainWindow);
   const webPermissionHandlers = WebPermissionHandlers(mainWindow);
 
-  // Add BrowserSync host to the allowed Content-Security-Policy origins
-  mainWindow.webContents.session.webRequest.onHeadersReceived(async (details, callback) => {
-    if (details.responseHeaders?.['content-security-policy']) {
-      let cspHeader = details.responseHeaders['content-security-policy'][0];
-      const bsHost = getBrowserSyncHost();
-
-      cspHeader = cspHeader.replace('default-src', `default-src ${bsHost}`);
-      cspHeader = cspHeader.replace('script-src', `script-src ${bsHost}`);
-      cspHeader = cspHeader.replace('script-src-elem', `script-src-elem ${bsHost}`);
-      cspHeader = cspHeader.replace(
-        'connect-src',
-        `connect-src ${bsHost} wss://${bsHost} ws://${bsHost}`
-      );
-      cspHeader = cspHeader.replace('child-src', `child-src ${bsHost}`);
-      cspHeader = cspHeader.replace('worker-src', `worker-src ${bsHost}`); // Required when/if the browser-sync script is eventually relocated to a web worker
-
-      details.responseHeaders['content-security-policy'][0] = cspHeader;
-    }
-    callback({responseHeaders: details.responseHeaders});
-  });
+  // The BrowserSync CSP rewrite, Accept-Language injection and permission
+  // handlers are registered per session in ./session-handlers, so that panes
+  // running on a profile partition get them too.
 
   mainWindow.loadURL(
     `${resolveHtmlPath('index.html')}${urlToOpen ? `?urlToOpen=${encodeURI(urlToOpen)}` : ''}`
@@ -301,6 +287,9 @@ app.on('certificate-error', (event, _, url, __, ___, callback) => {
 app
   .whenReady()
   .then(() => {
+    // Must run before any window or webview creates a session, so that every
+    // session -- default or profile partition -- gets its handlers.
+    initSessionHandlers();
     createWindow();
     app.on('activate', () => {
       // On macOS it's common to re-create a window in the app when the

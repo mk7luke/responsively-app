@@ -41,6 +41,10 @@ export const IPC_MAIN_CHANNELS = {
   UPDATE_SITE_PERMISSION: 'update-site-permission',
   CLEAR_SITE_PERMISSIONS: 'clear-site-permissions',
   PERMISSION_UPDATED: 'permission-updated',
+  CLEAR_PROFILE_STORAGE: 'clear-profile-storage',
+  DESTROY_PROFILE_STORAGE: 'destroy-profile-storage',
+  REGISTER_WEBVIEW_PROFILE: 'register-webview-profile',
+  UNREGISTER_WEBVIEW_PROFILE: 'unregister-webview-profile',
 } as const;
 
 export type Channels = (typeof IPC_MAIN_CHANNELS)[keyof typeof IPC_MAIN_CHANNELS];
