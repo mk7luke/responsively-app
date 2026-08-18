@@ -10,6 +10,7 @@ import screenshotSfx from 'renderer/assets/sfx/screenshot.mp3';
 import {updateWebViewHeightAndScale} from 'common/webViewUtils';
 import {ColorBlindnessTools} from './ColorBlindnessTools';
 import DesignOverlayControls from './DesignOverlayControls';
+import ProfileSelector from './ProfileSelector';
 
 interface Props {
   webview: Electron.WebviewTag | null;
@@ -193,6 +194,7 @@ const Toolbar = ({
           <Icon icon="tdesign:measurement-1" />
         </Button>
         <ColorBlindnessTools webview={webview} />
+        <ProfileSelector device={device} />
       </div>
       <Button
         onClick={() => onIndividualLayoutHandler(device)}

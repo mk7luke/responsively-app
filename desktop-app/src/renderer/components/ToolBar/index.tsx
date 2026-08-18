@@ -131,6 +131,14 @@ const ToolBar = () => {
       >
         <Icon icon="lucide:plus" width={16} />
       </Button>
+      <Button
+        onClick={() => {
+          dispatch(setAppView(APP_VIEWS.PROFILE_MANAGER));
+        }}
+        title="Profile Manager"
+      >
+        <Icon icon="lucide:users" width={16} />
+      </Button>
       <Menu />
       <ModalLoader isOpen={isCapturingScreenshot} onClose={handleClose} title="Screenshot" />
     </div>
