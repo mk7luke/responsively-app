@@ -4,6 +4,7 @@ import os from 'os';
 // Test files ordered by duration (slowest first) so long-running files
 // get scheduled onto workers early, minimizing total wall-clock time.
 const testOrder = [
+  'device-profiles.spec.ts',
   'device-interaction-mirroring.spec.ts',
   'cross-device-mirroring.spec.ts',
   'color-blindness.spec.ts',

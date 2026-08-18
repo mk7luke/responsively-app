@@ -50,7 +50,11 @@ const ProfileSelector = ({device}: Props) => {
     <DropDown
       className="!px-1"
       label={
-        <span className="flex items-center" title={`Profile: ${profile.name}`}>
+        <span
+          className="flex items-center"
+          title={`Profile: ${profile.name}`}
+          data-testid="device-profile-selector"
+        >
           {isDefaultProfile(profile.id) ? (
             <Icon icon="mdi:account-circle-outline" />
           ) : (
