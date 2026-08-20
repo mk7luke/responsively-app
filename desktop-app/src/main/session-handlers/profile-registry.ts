@@ -21,6 +21,8 @@ import store from '../../store';
 
 const profileByWebContentsId = new Map<number, string>();
 const profileBySession = new WeakMap<Session, string>();
+// Which renderer registered each guest, so only that renderer can unregister it.
+const ownerByWebContentsId = new Map<number, number>();
 
 const rememberSessionProfile = (targetSession: Session | null | undefined, profileId: string) => {
   if (targetSession == null || profileId === DEFAULT_PROFILE_ID) {
@@ -54,13 +56,6 @@ export const getSessionForProfile = (profileId: string): Session => {
   return profileSession;
 };
 
-/**
- * Creates every persisted profile's session up front and records which profile
- * it belongs to. Must run after app.whenReady(). Without this, a pane's profile
- * is only known once the renderer has registered it on dom-ready, and anything
- * the guest page does before that (a permission request from an inline script)
- * would be attributed to the default profile.
- */
 const seedFromProfileList = (profiles: Profile[] | undefined) => {
   (profiles ?? []).forEach((profile) => {
     if (profile?.id == null || profile.id === DEFAULT_PROFILE_ID) {
@@ -70,6 +65,13 @@ const seedFromProfileList = (profiles: Profile[] | undefined) => {
   });
 };
 
+/**
+ * Creates every persisted profile's session up front and records which profile
+ * it belongs to. Must run after app.whenReady(). Without this, a pane's profile
+ * is only known once the renderer has registered it on dom-ready, and anything
+ * the guest page does before that (a permission request from an inline script)
+ * would be attributed to the default profile.
+ */
 export const seedProfileSessions = () => {
   try {
     seedFromProfileList(store.get('profiles') as Profile[] | undefined);
@@ -93,8 +95,15 @@ export const seedProfileSessions = () => {
   }
 };
 
-export const registerWebContentsProfile = (webContentsId: number, profileId: string) => {
+export const registerWebContentsProfile = (
+  webContentsId: number,
+  profileId: string,
+  ownerWebContentsId?: number
+) => {
   profileByWebContentsId.set(webContentsId, profileId);
+  if (ownerWebContentsId != null) {
+    ownerByWebContentsId.set(webContentsId, ownerWebContentsId);
+  }
 
   try {
     const contents = webContents.fromId(webContentsId);
@@ -104,6 +113,7 @@ export const registerWebContentsProfile = (webContentsId: number, profileId: str
       // entry for every pane ever created.
       contents.once('destroyed', () => {
         profileByWebContentsId.delete(webContentsId);
+        ownerByWebContentsId.delete(webContentsId);
       });
     }
   } catch (e) {
@@ -118,12 +128,22 @@ export const registerWebContentsProfile = (webContentsId: number, profileId: str
  * A stale unregister would then drop the live pane's mapping. Only remove the
  * registration that is actually still there.
  */
-export const unregisterWebContentsProfile = (webContentsId: number, profileId?: string) => {
+export const unregisterWebContentsProfile = (
+  webContentsId: number,
+  profileId?: string,
+  requesterWebContentsId?: number
+) => {
+  const owner = ownerByWebContentsId.get(webContentsId);
+  if (requesterWebContentsId != null && owner != null && owner !== requesterWebContentsId) {
+    return;
+  }
+
   if (profileId != null && profileByWebContentsId.get(webContentsId) !== profileId) {
     return;
   }
 
   profileByWebContentsId.delete(webContentsId);
+  ownerByWebContentsId.delete(webContentsId);
 };
 
 export const getProfileIdForWebContents = (contents: WebContents | null | undefined): string => {
@@ -179,25 +199,26 @@ export const initProfileRegistryHandlers = () => {
         return;
       }
 
-      registerWebContentsProfile(webContentsId, profileId);
+      registerWebContentsProfile(webContentsId, profileId, event.sender.id);
     }
   );
 
   ipcMain.on(
     IPC_MAIN_CHANNELS.UNREGISTER_WEBVIEW_PROFILE,
-    (_event, {webContentsId, profileId}: {webContentsId: number; profileId?: string}) => {
+    (event, {webContentsId, profileId}: {webContentsId: number; profileId?: string}) => {
       if (typeof webContentsId !== 'number' || !Number.isInteger(webContentsId)) {
         return;
       }
 
-      // The guest is usually already destroyed by the time this arrives, so the
-      // ownership check above cannot be repeated here. Requiring the profile id
-      // to match is what stops a stale or foreign message from dropping a live
-      // pane's registration; and since session -> profile is seeded separately,
-      // losing an id registration degrades to a lookup that still resolves.
+      // The guest is usually already destroyed by the time this arrives, so
+      // ownership cannot be re-derived from it. The owning renderer recorded at
+      // registration is used instead, so only the renderer that registered a
+      // guest can drop it; the profile id check additionally rejects a stale
+      // message from that same renderer.
       unregisterWebContentsProfile(
         webContentsId,
-        isValidProfileId(profileId) ? profileId : undefined
+        isValidProfileId(profileId) ? profileId : undefined,
+        event.sender.id
       );
     }
   );

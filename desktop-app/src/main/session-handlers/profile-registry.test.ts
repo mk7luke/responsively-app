@@ -51,6 +51,24 @@ describe('unregisterWebContentsProfile', () => {
     expect(getProfileIdForWebContents(fakeContents(12, session) as never)).toBe('customer');
   });
 
+  it('ignores an unregister from a renderer that did not register it', () => {
+    const session = {};
+    registerWebContentsProfile(14, 'admin', 1);
+
+    unregisterWebContentsProfile(14, 'admin', 2);
+
+    expect(getProfileIdForWebContents(fakeContents(14, session) as never)).toBe('admin');
+  });
+
+  it('accepts an unregister from the renderer that registered it', () => {
+    const session = {};
+    registerWebContentsProfile(15, 'admin', 1);
+
+    unregisterWebContentsProfile(15, 'admin', 1);
+
+    expect(getProfileIdForWebContents(fakeContents(15, session) as never)).toBe(DEFAULT_PROFILE_ID);
+  });
+
   it('removes the registration when no profile is supplied', () => {
     const session = {};
     registerWebContentsProfile(13, 'admin');
