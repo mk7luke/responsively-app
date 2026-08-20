@@ -6,6 +6,7 @@ import {ClearStorageDataOptions, app, ipcMain, session, webContents} from 'elect
 import {IPC_MAIN_CHANNELS} from '../../common/constants';
 import {getPartitionForProfile, isDefaultProfile} from '../../common/profiles';
 import {getSessionForProfile} from '../session-handlers/profile-registry';
+import {clearPermissionsForProfile} from '../web-permissions';
 
 export interface DeleteStorageArgs {
   webContentsId: number;
@@ -60,6 +61,10 @@ const clearProfileStorage = async (
     await profileSession.clearCache();
   } else {
     await profileSession.clearStorageData({storages} as ClearStorageDataOptions);
+    // Permission grants are persisted separately from session storage, so a
+    // full clear has to drop them as well or a "cleared" profile keeps its
+    // camera and microphone grants.
+    clearPermissionsForProfile(profileId);
   }
   return {done: true};
 };
@@ -98,6 +103,7 @@ export const destroyProfileStorage = async (
   const profileSession = session.fromPartition(partition);
   await profileSession.clearStorageData();
   await profileSession.clearCache();
+  clearPermissionsForProfile(profileId);
 
   try {
     const partitionDir = path.join(

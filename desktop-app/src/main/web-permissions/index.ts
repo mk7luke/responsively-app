@@ -8,9 +8,18 @@ import {
   getProfileIdForSession,
 } from '../session-handlers/profile-registry';
 
-// eslint-disable-next-line import/prefer-default-export
+// Permission records live outside Electron's session storage, so clearing or
+// deleting a profile has to drop them too. The storage manager owns those IPC
+// endpoints and reaches the live manager through here.
+let activePermissionsManager: PermissionsManager | null = null;
+
+export const clearPermissionsForProfile = (profileId: string) => {
+  activePermissionsManager?.clearProfilePermissions(profileId);
+};
+
 export const WebPermissionHandlers = (mainWindow: BrowserWindow) => {
   const permissionsManager = new PermissionsManager(mainWindow);
+  activePermissionsManager = permissionsManager;
   return {
     init: () => {
       // Permission handlers are registered per session by the session-handlers
