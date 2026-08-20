@@ -114,18 +114,25 @@ test.describe('Device profiles', () => {
     expect(defaultCookie).toContain('profile_probe=default_value');
     expect(defaultStorage).toBe('default_value');
 
-    // A value written in the isolated pane must not leak back the other way.
+    // Values written in the isolated pane must not leak back the other way —
+    // cookies as well as localStorage, since they are separate stores.
     await runInWebview(
       app,
       1,
-      "window.localStorage.setItem('profile_probe', 'isolated_value'); true"
+      `document.cookie = 'isolated_probe=isolated_value; path=/';
+       window.localStorage.setItem('profile_probe', 'isolated_value');
+       true`
     );
+
     const defaultStorageAfter = await runInWebview(
       app,
       0,
       "window.localStorage.getItem('profile_probe')"
     );
+    const defaultCookieAfter = await runInWebview(app, 0, 'document.cookie');
+
     expect(defaultStorageAfter).toBe('default_value');
+    expect(defaultCookieAfter).not.toContain('isolated_probe');
   });
 
   test('BrowserSync client is still injected on a non-default profile', async ({

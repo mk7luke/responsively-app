@@ -30,7 +30,10 @@ import {initNativeFunctionHandlers} from './native-functions';
 import {WebPermissionHandlers} from './web-permissions';
 import {initHttpBasicAuthHandlers} from './http-basic-auth';
 import {initSessionHandlers} from './session-handlers';
-import {initProfileRegistryHandlers} from './session-handlers/profile-registry';
+import {
+  initProfileRegistryHandlers,
+  seedProfileSessions,
+} from './session-handlers/profile-registry';
 import {initAppMetaHandlers} from './app-meta';
 import {openUrl} from './protocol-handler';
 import {AppUpdater} from './app-updater';
@@ -290,6 +293,9 @@ app
     // Must run before any window or webview creates a session, so that every
     // session -- default or profile partition -- gets its handlers.
     initSessionHandlers();
+    // Creates each persisted profile's session so its identity is known before
+    // any pane loads a page.
+    seedProfileSessions();
     createWindow();
     app.on('activate', () => {
       // On macOS it's common to re-create a window in the app when the

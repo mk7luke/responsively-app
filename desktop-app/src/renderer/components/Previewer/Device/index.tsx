@@ -158,8 +158,11 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
       webview.removeEventListener('dom-ready', onDomReady);
       setWebviewReady(false);
       if (registeredWebContentsId != null) {
+        // The profile id is sent so main only drops this registration, never a
+        // replacement pane that already claimed the same id.
         window.electron.ipcRenderer.sendMessage(IPC_MAIN_CHANNELS.UNREGISTER_WEBVIEW_PROFILE, {
           webContentsId: registeredWebContentsId,
+          profileId: profile.id,
         });
       }
     };
