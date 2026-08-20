@@ -53,12 +53,28 @@ const ProfileManager = () => {
   };
 
   const handleDeleteProfile = async (profile: Profile) => {
+    // Destroy the data first. Dropping the profile from the UI before its
+    // storage is gone would strand the partition on disk with no way to reach
+    // it again, while the UI claimed the delete succeeded.
+    try {
+      const result = await window.electron.ipcRenderer.invoke<
+        DestroyProfileStorageArgs,
+        DestroyProfileStorageResult
+      >(IPC_MAIN_CHANNELS.DESTROY_PROFILE_STORAGE, {profileId: profile.id});
+
+      if (!result?.done) {
+        throw new Error(`Storage for profile ${profile.id} was not destroyed`);
+      }
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('Failed to delete profile', profile.id, e);
+      // eslint-disable-next-line no-alert
+      alert(`Could not delete profile "${profile.name}". Its data is still on disk.`);
+      return;
+    }
+
     dispatch(deleteProfile(profile.id));
     dispatch(removeProfileAssignments(profile.id));
-    await window.electron.ipcRenderer.invoke<
-      DestroyProfileStorageArgs,
-      DestroyProfileStorageResult
-    >(IPC_MAIN_CHANNELS.DESTROY_PROFILE_STORAGE, {profileId: profile.id});
   };
 
   return (

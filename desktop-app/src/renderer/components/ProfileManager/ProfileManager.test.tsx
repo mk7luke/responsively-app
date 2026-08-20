@@ -55,6 +55,28 @@ describe('ProfileManager', () => {
     });
   });
 
+  it('keeps the profile when destroying its storage fails', async () => {
+    const invoke = window.electron.ipcRenderer.invoke as unknown as ReturnType<typeof vi.fn>;
+    invoke.mockResolvedValueOnce({done: false});
+    // eslint-disable-next-line no-alert
+    window.alert = vi.fn();
+
+    renderWithRedux();
+
+    fireEvent.click(screen.getByText('New Profile'));
+    fireEvent.change(screen.getByLabelText('Profile Name'), {target: {value: 'Doomed'}});
+    fireEvent.click(screen.getByText('Add'));
+    await waitFor(() => expect(screen.getByText('Doomed')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTitle('Delete Profile'));
+    fireEvent.click(screen.getByText('Confirm'));
+
+    // Dropping it from the UI would strand its partition on disk with no way
+    // to reach it again.
+    await waitFor(() => expect(window.alert).toHaveBeenCalled());
+    expect(screen.getByText('Doomed')).toBeInTheDocument();
+  });
+
   it('offers no delete control for the default profile', () => {
     renderWithRedux();
 

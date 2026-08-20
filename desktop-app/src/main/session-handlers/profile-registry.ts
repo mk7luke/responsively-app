@@ -61,15 +61,31 @@ export const getSessionForProfile = (profileId: string): Session => {
  * the guest page does before that (a permission request from an inline script)
  * would be attributed to the default profile.
  */
+const seedFromProfileList = (profiles: Profile[] | undefined) => {
+  (profiles ?? []).forEach((profile) => {
+    if (profile?.id == null || profile.id === DEFAULT_PROFILE_ID) {
+      return;
+    }
+    getSessionForProfile(profile.id);
+  });
+};
+
 export const seedProfileSessions = () => {
   try {
-    const profiles = (store.get('profiles') as Profile[] | undefined) ?? [];
+    seedFromProfileList(store.get('profiles') as Profile[] | undefined);
 
-    profiles.forEach((profile) => {
-      if (profile?.id == null || profile.id === DEFAULT_PROFILE_ID) {
-        return;
+    // Profiles created while the app is running must be seeded too, otherwise
+    // they carry the same early-permission-request gap this seeding closes:
+    // their session would only become known once a pane reached dom-ready.
+    // The renderer persists through the main-process store, so this fires as
+    // soon as a profile is created.
+    store.onDidChange('profiles', (profiles: Profile[] | undefined) => {
+      try {
+        seedFromProfileList(profiles);
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error('Failed to seed sessions for updated profiles', e);
       }
-      getSessionForProfile(profile.id);
     });
   } catch (e) {
     // eslint-disable-next-line no-console
