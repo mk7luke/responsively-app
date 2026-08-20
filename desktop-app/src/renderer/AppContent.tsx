@@ -9,6 +9,7 @@ import ThemeProvider from './context/ThemeProvider';
 import type {AppView} from './store/features/ui';
 import {APP_VIEWS, selectAppView} from './store/features/ui';
 import DeviceManager from './components/DeviceManager';
+import ProfileManager from './components/ProfileManager';
 import KeyboardShortcutsManager from './components/KeyboardShortcutsManager';
 import {ReleaseNotes} from './components/ReleaseNotes';
 import {Sponsorship} from './components/Sponsorship';
@@ -29,6 +30,8 @@ const getView = (appView: AppView) => {
       return <Browser />;
     case APP_VIEWS.DEVICE_MANAGER:
       return <DeviceManager />;
+    case APP_VIEWS.PROFILE_MANAGER:
+      return <ProfileManager />;
     default:
       return <Browser />;
   }

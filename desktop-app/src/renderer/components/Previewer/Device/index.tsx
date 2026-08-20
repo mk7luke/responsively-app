@@ -1,6 +1,7 @@
 import cx from 'classnames';
-import {PREVIEW_LAYOUTS} from 'common/constants';
+import {IPC_MAIN_CHANNELS, PREVIEW_LAYOUTS} from 'common/constants';
 import {Device as IDevice} from 'common/deviceList';
+import {getPartitionForProfile, isDefaultProfile} from 'common/profiles';
 import {
   InspectElementArgs,
   OpenDevtoolsArgs,
@@ -50,6 +51,8 @@ import {
   setRuler,
 } from '../../../store/features/ruler';
 import {selectDarkMode} from '../../../store/features/ui';
+import {selectDeviceProfileId} from '../../../store/features/device-manager';
+import {selectProfileById} from '../../../store/features/profiles';
 import useKeyboardShortcut, {
   SHORTCUT_CHANNEL,
 } from '../../KeyboardShortcutsManager/useKeyboardShortcut';
@@ -92,6 +95,19 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
   const initialAddress = useRef<string>(address);
   const [webviewReady, setWebviewReady] = useState<boolean>(false);
 
+  const profileId = useSelector(selectDeviceProfileId(device.id));
+  const profile = useSelector(selectProfileById(profileId));
+  // A webview's partition is immutable once attached, so switching profiles
+  // means recreating the element -- see the key on the <webview> below.
+  const partition = getPartitionForProfile(profile.id);
+
+  // State that lives inside the guest page and would otherwise be lost when the
+  // element is recreated.
+  const lastScroll = useRef<{x: number; y: number}>({x: 0, y: 0});
+  const devtoolsBound = useRef<boolean>(false);
+  const previousProfile = useRef<string>(profile.id);
+  const pendingRestore = useRef<{scroll: {x: number; y: number}; devtools: boolean} | null>(null);
+
   // Navigation is driven from the main process (instead of the <webview> src
   // attribute or webview.loadURL) so that superseded loads don't surface as
   // unhandled ERR_ABORTED errors from Electron's guest-view manager.
@@ -120,13 +136,68 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
   useEffect(() => {
     const webview = ref.current;
     if (!webview) return undefined;
-    const onDomReady = () => setWebviewReady(true);
+    let registeredWebContentsId: number | null = null;
+
+    const onDomReady = () => {
+      setWebviewReady(true);
+      // The main process cannot ask a session which partition it belongs to, so
+      // the pane tells it which profile this webContents is running as.
+      try {
+        registeredWebContentsId = webview.getWebContentsId();
+        window.electron.ipcRenderer.sendMessage(IPC_MAIN_CHANNELS.REGISTER_WEBVIEW_PROFILE, {
+          webContentsId: registeredWebContentsId,
+          profileId: profile.id,
+        });
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error('Error registering webview profile', e);
+      }
+    };
     webview.addEventListener('dom-ready', onDomReady);
     return () => {
       webview.removeEventListener('dom-ready', onDomReady);
       setWebviewReady(false);
+      if (registeredWebContentsId != null) {
+        // The profile id is sent so main only drops this registration, never a
+        // replacement pane that already claimed the same id.
+        window.electron.ipcRenderer.sendMessage(IPC_MAIN_CHANNELS.UNREGISTER_WEBVIEW_PROFILE, {
+          webContentsId: registeredWebContentsId,
+          profileId: profile.id,
+        });
+      }
     };
-  }, [ref]);
+    // profile.id is a dependency because the <webview> element is recreated when
+    // it changes, and this listener must bind to the new element.
+  }, [ref, profile.id]);
+
+  // Track whether devtools is currently attached to this pane. The main process
+  // binds devtools by webContents id, which changes when the element is
+  // recreated, so the binding has to be re-established after a profile switch.
+  useEffect(() => {
+    const webview = ref.current;
+    if (webview == null || !webviewReady) {
+      return;
+    }
+    try {
+      devtoolsBound.current =
+        isDevtoolsOpen && devtoolsOpenForWebviewId === webview.getWebContentsId();
+    } catch (e) {
+      devtoolsBound.current = false;
+    }
+  }, [isDevtoolsOpen, devtoolsOpenForWebviewId, webviewReady]);
+
+  // On a profile change the element has already been recreated by the time
+  // effects run, but these refs still hold the outgoing pane's state.
+  useEffect(() => {
+    if (previousProfile.current === profile.id) {
+      return;
+    }
+    previousProfile.current = profile.id;
+    pendingRestore.current = {
+      scroll: {...lastScroll.current},
+      devtools: devtoolsBound.current,
+    };
+  }, [profile.id]);
 
   const isIndividualLayout = layout === PREVIEW_LAYOUTS.INDIVIDUAL;
 
@@ -304,6 +375,29 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
     }
   };
 
+  // Restores what the recreated element lost. Runs after openDevTools is
+  // defined, since it re-attaches the devtools binding.
+  useEffect(() => {
+    const webview = ref.current;
+    const restore = pendingRestore.current;
+    if (webview == null || !webviewReady || restore == null) {
+      return;
+    }
+    pendingRestore.current = null;
+
+    const {x, y} = restore.scroll;
+    if (x !== 0 || y !== 0) {
+      webview.executeJavaScript(`window.scrollTo(${x}, ${y}); true`).catch((e) => {
+        // eslint-disable-next-line no-console
+        console.error('Error restoring scroll position', e);
+      });
+    }
+
+    if (restore.devtools) {
+      openDevTools();
+    }
+  }, [webviewReady, openDevTools]);
+
   useEffect(() => {
     if (!ref.current) {
       return;
@@ -314,6 +408,11 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
     const didNavigateHandler = (e: Electron.DidNavigateEvent | Electron.DidNavigateInPageEvent) => {
       // Only DidNavigateInPageEvent has isMainFrame
       if ('isMainFrame' in e && e.isMainFrame === false) return;
+
+      // Keep the src attribute in step with where the pane actually is, so a
+      // profile switch recreates the element on the current page rather than
+      // reloading whatever it first opened.
+      initialAddress.current = e.url;
       // Only update Redux on the primary device and only if this navigation wasn't initiated by AddressBar
       if (isPrimary && !isNavigatingFromAddressBar.current) {
         dispatch(setAddress(e.url));
@@ -334,6 +433,10 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
 
     const ipcMessageHandler = (e: Electron.IpcMessageEvent) => {
       if (e.channel === 'pass-scroll-data') {
+        lastScroll.current = {
+          x: e.args[0].coordinates.scrollX,
+          y: e.args[0].coordinates.scrollY,
+        };
         setCoordinates({
           deltaX: e.args[0].coordinates.x,
           deltaY: e.args[0].coordinates.y,
@@ -434,7 +537,18 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
         handlerRemover();
       });
     };
-  }, [ref, dispatch, registerNavigationHandlers, isPrimary, inspectElement, openDevTools, address]);
+  }, [
+    ref,
+    dispatch,
+    registerNavigationHandlers,
+    isPrimary,
+    inspectElement,
+    openDevTools,
+    address,
+    // The <webview> element is recreated on a profile change, so these
+    // listeners must rebind to the new element.
+    profile.id,
+  ]);
 
   useEffect(() => {
     // Reload keyboard shortcuts effect
@@ -457,7 +571,7 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
     return () => {
       window.electron.ipcRenderer.removeListener('reload', reloadHandler);
     };
-  }, [ref]);
+  }, [ref, profile.id]);
 
   useEffect(() => {
     if (!ref.current || !webviewReady) {
@@ -518,34 +632,36 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
     }
 
     const webview = ref.current;
-    webview.addEventListener('dom-ready', () => {
+    const hideScrollbars = () => {
       webview.insertCSS(`
                ::-webkit-scrollbar {
               display: none;
               } `);
-    });
+    };
+    webview.addEventListener('dom-ready', hideScrollbars);
 
     // eslint-disable-next-line consistent-return
     return () => {
-      webview.removeEventListener('dom-ready', () => {});
+      webview.removeEventListener('dom-ready', hideScrollbars);
     };
-  }, [device.isMobileCapable]);
+  }, [device.isMobileCapable, profile.id]);
 
   useEffect(() => {
     const webview = ref.current;
 
-    if (isPrimary && webview) {
-      webview.addEventListener('dom-ready', () => {
-        const pageTitle = webview.getTitle();
-        dispatch(setPageTitle(pageTitle));
-      });
+    if (!isPrimary || !webview) {
+      return undefined;
     }
 
-    // eslint-disable-next-line consistent-return
-    return () => {
-      webview?.removeEventListener('dom-ready', () => {});
+    const updatePageTitle = () => {
+      dispatch(setPageTitle(webview.getTitle()));
     };
-  }, [dispatch, isPrimary]);
+    webview.addEventListener('dom-ready', updatePageTitle);
+
+    return () => {
+      webview.removeEventListener('dom-ready', updatePageTitle);
+    };
+  }, [dispatch, isPrimary, profile.id]);
 
   const scaledHeight = height * zoomfactor;
   const scaledWidth = width * zoomfactor;
@@ -560,7 +676,17 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
       })}
     >
       <div className="flex justify-between">
-        <span>
+        <span className="flex items-center">
+          {/* Hidden entirely on the default profile, so anyone who never opens
+              the Profiles UI sees no change. */}
+          {isDefaultProfile(profile.id) ? null : (
+            <span
+              className="mr-[6px] inline-block h-2 w-2 shrink-0 rounded-full"
+              style={{backgroundColor: profile.color}}
+              title={`Profile: ${profile.name}`}
+              data-testid="device-profile-indicator"
+            />
+          )}
           {device.name}
           <span className="ml-[2px] text-xs opacity-60">
             {width}x{height}
@@ -605,6 +731,9 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
           />
           <div className="bg-white">
             <webview
+              // Recreates the element when the profile changes: a partition
+              // cannot be changed on an attached webview.
+              key={`${device.id}-${profile.id}`}
               id={device.name}
               src={initialAddress.current}
               style={{
@@ -624,6 +753,10 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
               allowpopups={isPrimary ? true : undefined}
               /* eslint-disable-next-line react/no-unknown-property */
               useragent={device.userAgent}
+              // Undefined for the default profile, which keeps using the
+              // default session so existing users see no change.
+              /* eslint-disable-next-line react/no-unknown-property */
+              partition={partition}
             />
           </div>
 

@@ -5,6 +5,7 @@ import type {RootState} from '../..';
 export const APP_VIEWS = {
   BROWSER: 'BROWSER',
   DEVICE_MANAGER: 'DEVICE_MANAGER',
+  PROFILE_MANAGER: 'PROFILE_MANAGER',
 } as const;
 
 export type AppView = (typeof APP_VIEWS)[keyof typeof APP_VIEWS];

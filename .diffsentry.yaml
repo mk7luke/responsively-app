@@ -1,0 +1,463 @@
+# DiffSentry configuration for responsively-app.
+#
+# Stack (detected, not assumed): Electron 43 desktop app in desktop-app/,
+# TypeScript + React 18 + Redux Toolkit + Tailwind, bundled with webpack (ERB
+# layout under desktop-app/.erb/configs). Unit tests are Vitest (jsdom,
+# globals: true, config in desktop-app/vitest.config.ts); e2e is Playwright
+# driving the real Electron binary (desktop-app/e2e). Persistence is
+# electron-store with a JSON schema in desktop-app/src/store/index.ts and
+# versioned migrations in desktop-app/src/store/migrations.ts.
+#
+# All three CI workflows (.github/workflows/{test,publish,codeql-analysis}.yml)
+# set working-directory: ./desktop-app, so that is the maintained surface.
+
+reviews:
+  # chill: desktop-app/src holds ~156 TS/TSX files and only 2 people have
+  # committed in the last 90 days. Assertive would be noise at this size.
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  commit_status: true
+  thread_gate: blocking
+
+  walkthrough:
+    enabled: true
+    collapse: true
+    changed_files_summary: true
+    # Most PRs here are single-area UI or main-process changes; sequence
+    # diagrams rarely earn their space. Effort estimates do, because IPC
+    # changes span main + preload + renderer and look smaller than they are.
+    sequence_diagrams: false
+    estimate_effort: true
+    suggested_labels: true
+    suggested_reviewers: false
+    poem: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+    auto_incremental_review: true
+    # dependabot[bot] genuinely opens PRs here (present in git log --pretty='%an');
+    # allcontributors[bot] only edits .all-contributorsrc and README.
+    ignore_usernames:
+      - dependabot[bot]
+      - allcontributors[bot]
+    ignore_title_keywords:
+      - wip
+      - '[skip review]'
+
+  path_filters:
+    # Build output and vendored bundles. release/app/dist is the packaged
+    # main/renderer bundle; .erb/dll is the webpack DLL prebuild.
+    - '!desktop-app/release/**'
+    - '!desktop-app/.erb/dll/**'
+    - '!**/dist/**'
+    - '!**/build/**'
+    - '!**/node_modules/**'
+    - '!**/*.min.*'
+    - '!**/*.map'
+    - '!desktop-app/test-results/**'
+    - '!desktop-app/e2e/playwright-report/**'
+    - '!coverage/**'
+    - '!**/package-lock.json'
+    - '!**/yarn.lock'
+    # A single minified third-party inspector bundle stored as a TS string
+    # literal. Reviewing its diff is meaningless.
+    - '!desktop-app/src/renderer/components/Previewer/Device/assets.ts'
+    # Frozen predecessor of desktop-app. No CI workflow builds or tests it.
+    - '!desktop-app-legacy/**'
+    # Generated contributor list.
+    - '!.all-contributorsrc'
+
+  path_instructions:
+    # The main process is the privilege boundary: it can touch the filesystem,
+    # spawn windows and open external URLs on behalf of arbitrary previewed
+    # pages. Renderer input reaching these handlers is untrusted.
+    - path: 'desktop-app/src/main/**'
+      instructions: |
+        This is the Electron main process — the privilege boundary. Treat every
+        argument arriving over IPC as untrusted renderer input, since previewed
+        pages are arbitrary third-party sites.
+
+        Check that new ipcMain.handle/ipcMain.on handlers validate their
+        arguments before use, especially anything that becomes a filesystem
+        path, a URL passed to shell.openExternal, or a webContents id.
+        webContents.fromId() returns null for a destroyed view — require
+        optional chaining or an explicit guard.
+
+        Flag any widening of window/webview privileges (nodeIntegration,
+        contextIsolation, webSecurity, allowRunningInsecureContent) — the
+        BrowserWindow in main.ts deliberately sets only preload and
+        webviewTag.
+
+    # Session handling is the backbone of the per-device profiles feature:
+    # each non-default profile is its own persist: partition, so a handler
+    # bound to one session silently does not apply to the others.
+    - path: 'desktop-app/src/main/session-handlers/**'
+      instructions: |
+        Every session-scoped handler must be registered here, inside
+        registerSessionHandlers(), which is wired to app.on('session-created')
+        so it covers profile partitions as well as the default session.
+
+        Reject changes that register permission handlers, webRequest hooks
+        (onBeforeSendHeaders / onHeadersReceived) or storage clearing directly
+        on session.defaultSession — panes running on a profile partition would
+        silently miss them. The BrowserSync CSP rewrite is the sharpest case:
+        losing it on a partition breaks hot reload only for non-default
+        profiles, which no default-profile testing would catch.
+
+        The default profile MUST keep mapping to the default session
+        (getPartitionForProfile returns undefined for it). Giving it a named
+        partition would discard every existing user's cookies on upgrade.
+
+    # Permission decisions are persisted and keyed by profile + origin. Getting
+    # the key wrong silently shares a grant across accounts.
+    - path: 'desktop-app/src/main/web-permissions/**'
+      instructions: |
+        Permission records are persisted to the electron-store `webPermissions`
+        key and are scoped per profile: the key is profileId + origin, not
+        origin alone. A change that drops the profile dimension re-introduces a
+        cross-profile leak where granting the camera as one account grants it
+        for every other account on the same site.
+
+        clearStorageData must run against the session belonging to the
+        requesting profile, never session.defaultSession.
+
+    # Credential handling. The queue here previously keyed on host alone, which
+    # handed one profile's credentials to another; keep that fix intact.
+    - path: 'desktop-app/src/main/http-basic-auth/**'
+      instructions: |
+        This handles HTTP basic auth credentials. The in-flight queue must stay
+        keyed by session identity plus host — keying by host alone means two
+        panes authenticating against the same host in different profiles share
+        whichever credentials arrive first.
+
+        Each AUTH_REQUEST carries a request id that must be correlated back on
+        AUTH_RESPONSE so a response flushes only the queue that asked for it.
+        Never log, persist or echo usernames or passwords.
+
+    # Persisted config: schema and migrations must move together, and
+    # electron-store gates migrations on the app version.
+    - path: 'desktop-app/src/store/**'
+      instructions: |
+        This is the persisted electron-store schema and its migrations.
+
+        Any new or changed schema key needs a matching migration, and
+        migrations are append-only — never edit a released migration in place,
+        since users who already ran it will not run it again.
+
+        Migration keys are semver and electron-store only applies keys at or
+        below the running app version, so a new migration requires bumping BOTH
+        desktop-app/package.json and desktop-app/release/app/package.json (the
+        latter is what app.getVersion() reads when packaged). Two migrations
+        cannot share a version key.
+
+        Migrations run against real user data: they must tolerate missing and
+        malformed values rather than assuming shape.
+
+    # Redux slices in this repo persist inside the reducer body, which makes
+    # Immer draft handling and mutation-of-fetched-state real hazards.
+    - path: 'desktop-app/src/renderer/store/features/**'
+      instructions: |
+        These slices persist to electron-store inline inside reducer bodies
+        (the established pattern here, not middleware).
+
+        Two specific hazards: (1) never hand an Immer draft to
+        window.electron.store.set — unwrap with current() (guarded by isDraft)
+        so plain data crosses the IPC boundary; (2) do not mutate the object
+        returned by window.electron.store.get and assign it into state — build
+        a new object instead. Mutating it only appears to work because each IPC
+        read returns a fresh copy, and breaks as soon as the value is a frozen
+        state object.
+
+        Selectors that resolve a profile or suite by id should fall back
+        sensibly when the id no longer exists rather than returning undefined.
+
+    # The device pane owns the <webview> lifecycle. Its partition is immutable
+    # after attach, so profile changes recreate the element.
+    - path: 'desktop-app/src/renderer/components/Previewer/Device/**'
+      instructions: |
+        This owns the <webview> lifecycle. A webview's partition cannot change
+        once attached, so switching a pane's profile recreates the element via
+        its React key.
+
+        Any effect that attaches listeners to the webview element must include
+        the profile id in its dependencies, or it stays bound to the destroyed
+        element after a switch. Listener cleanup must remove the same function
+        reference it added — removing a fresh inline arrow removes nothing and
+        leaks a listener on every profile change.
+
+        State living in the guest page (current URL, scroll position) and the
+        main-process devtools binding (keyed by webContents id) are lost when
+        the element is recreated; changes here should preserve them. Derive
+        partitions with getPartitionForProfile rather than building
+        'persist:...' strings by hand.
+
+    # The contextBridge surface is the only thing standing between previewed
+    # pages and Node.
+    - path: 'desktop-app/src/main/preload*.ts'
+      instructions: |
+        This is the contextBridge surface exposed to the renderer and to
+        previewed pages. Anything added here becomes reachable from web
+        content.
+
+        Do not expose raw Node APIs, the fs module, or a generic
+        ipcRenderer.send that accepts arbitrary channel names. New methods
+        should be narrow and typed against the Channels union in
+        common/constants.ts.
+
+    # Playwright drives the real packaged app; these tests are slow and the
+    # suite is order-sensitive.
+    - path: 'desktop-app/e2e/**'
+      instructions: |
+        Playwright tests drive the real Electron binary from
+        desktop-app/release/app, so they run against the BUILT bundle — a
+        source change without a rebuild tests stale code.
+
+        A new spec file must be added to the testOrder array in
+        e2e/playwright.config.ts: that array is the testMatch, so an
+        unlisted spec silently never runs.
+
+        Fixtures are worker-scoped, so app state (created profiles, navigation,
+        stored config) persists across tests in a file — tests must not assume
+        a clean slate. Prefer web-first assertions and testids over
+        waitForTimeout and title-based selectors.
+
+    # Shared code imported by BOTH main and renderer — it must stay free of
+    # environment-specific APIs.
+    - path: 'desktop-app/src/common/**'
+      instructions: |
+        Imported by both the main and renderer processes. Keep this free of
+        electron imports, Node built-ins and DOM access so it stays safe to
+        load on either side.
+
+        IPC channel names belong in the IPC_MAIN_CHANNELS map in constants.ts
+        rather than as scattered string literals.
+
+    # Small, separately-built MV3 extension; no CI covers it.
+    - path: 'browser-extension/src/**'
+      instructions: |
+        Standalone browser extension, built separately and not covered by CI.
+        Watch for over-broad host permissions, and for message handlers that
+        act on messages without checking the sender.
+
+  builtin_patterns: false
+
+  anti_patterns:
+    # Electron's secure defaults are relied on: main.ts sets only preload and
+    # webviewTag. Any downgrade here exposes Node to previewed third-party sites.
+    - name: electron-security-downgrade
+      pattern: 'nodeIntegration:\s*true|contextIsolation:\s*false|webSecurity:\s*false|allowRunningInsecureContent:\s*true'
+      severity: critical
+      type: security
+      message: Electron security setting downgraded.
+      advice: >-
+        This app loads arbitrary third-party sites in <webview> tags. Enabling
+        nodeIntegration or disabling contextIsolation/webSecurity gives those
+        pages a path to Node. Keep the defaults and pass data over the existing
+        contextBridge/IPC surface instead.
+      path: 'desktop-app/**'
+
+    # Regression guard for the per-device profiles feature: handlers bound to
+    # the default session never reach persist:profile-* partitions.
+    - name: handler-bound-to-default-session
+      pattern: 'session\.defaultSession\.(setPermissionRequestHandler|setPermissionCheckHandler|webRequest|clearStorageData|clearCache|setUserAgent|setProxy)'
+      severity: major
+      type: issue
+      message: Session-scoped handler registered directly on the default session.
+      advice: >-
+        Panes on a non-default profile use their own persist: partition and
+        would silently miss this. Register it inside registerSessionHandlers()
+        in src/main/session-handlers, which runs for every session via
+        app.on('session-created').
+      path: 'desktop-app/src/main/**'
+
+    # Partition names are derived from the profile id in one place; hand-built
+    # strings bypass the rule that the default profile has NO partition.
+    - name: hardcoded-profile-partition
+      pattern: 'persist:profile-'
+      severity: major
+      type: issue
+      message: Partition name built by hand instead of derived from the profile.
+      advice: >-
+        Use getPartitionForProfile() from common/profiles. It returns undefined
+        for the default profile so those panes keep using the default session —
+        hand-built strings lose that and would orphan existing users' cookies.
+      path: 'desktop-app/src/renderer/**'
+
+    # webpage.ts and Device/index.tsx interpolate coordinates into
+    # executeJavaScript; anything non-numeric there is script injection into an
+    # arbitrary third-party page.
+    - name: executejavascript-interpolation
+      pattern: 'executeJavaScript\(\s*`[^`]*\$\{'
+      severity: major
+      type: security
+      message: Value interpolated into executeJavaScript.
+      advice: >-
+        This string is evaluated inside a previewed third-party page. Only
+        interpolate values you have proven numeric or boolean; for anything
+        else pass arguments through a preload function or JSON.stringify the
+        value rather than splicing it into source.
+      path: 'desktop-app/src/**'
+
+    # ColorBlindnessTools builds overlay markup this way; new instances should
+    # justify themselves.
+    - name: innerhtml-assignment
+      pattern: '\.innerHTML\s*='
+      severity: major
+      type: security
+      message: Assignment to innerHTML.
+      advice: >-
+        If any part of this string comes from the previewed page (titles, URLs,
+        selectors, element text) this is an injection sink. Build nodes with
+        createElement/textContent, or assign only static literals.
+      path: 'desktop-app/src/**'
+
+    # app-meta/index.ts opens URLs arriving over IPC. Without a scheme check
+    # that reaches file: and custom protocol handlers.
+    - name: open-external-unvalidated
+      pattern: 'shell\.openExternal\(\s*[A-Za-z_$]'
+      severity: major
+      type: security
+      message: shell.openExternal called with a non-literal URL.
+      advice: >-
+        Validate the scheme is http: or https: before opening. Values arriving
+        over IPC originate from previewed pages, and openExternal will happily
+        hand file: or a custom protocol to the OS.
+      path: 'desktop-app/src/main/**'
+
+    # Every existing call site uses ?. because a pane can be destroyed between
+    # the renderer sending an id and main handling it.
+    - name: webcontents-fromid-unchecked
+      pattern: 'webContents\.fromId\([^)]*\)\.[a-zA-Z]'
+      severity: minor
+      type: issue
+      message: webContents.fromId() result used without a null check.
+      advice: >-
+        fromId returns null once a view is destroyed, which happens routinely
+        here — panes are recreated whenever their profile changes. Use optional
+        chaining or guard explicitly.
+      path: 'desktop-app/src/main/**'
+
+    # Exactly this bug shipped twice in Device/index.tsx: the cleanup removed a
+    # fresh arrow, so the listener was never released.
+    - name: no-op-listener-cleanup
+      pattern: 'removeEventListener\([^,]+,\s*\(\s*\)\s*=>\s*\{\s*\}\s*\)'
+      severity: major
+      type: issue
+      message: Listener cleanup removes a different function than was added.
+      advice: >-
+        removeEventListener matches on reference, so removing a fresh inline
+        arrow removes nothing. Hoist the handler into a named const and pass
+        that same reference to both add and remove.
+      path: 'desktop-app/src/**'
+
+    # fullyParallel is false and the suite is long; a stray .only silently
+    # reduces CI to one test while still reporting green.
+    - name: focused-test-committed
+      pattern: '\b(it|test|describe)\.only\('
+      severity: major
+      type: issue
+      message: Focused test committed.
+      advice: >-
+        A committed .only makes CI pass while skipping everything else. Remove
+        it before merging.
+      path: 'desktop-app/**'
+
+    # Short fixed sleeps are the established idiom across ~26 e2e files, so
+    # only long ones are worth a comment: those dominate the suite's runtime
+    # and are where waiting on the clock instead of the app actually bites.
+    - name: e2e-long-fixed-wait
+      pattern: 'waitForTimeout\(\s*([5-9]\d{3}|\d{5,})'
+      severity: minor
+      type: suggestion
+      message: Long fixed sleep (>=5s) in an e2e test.
+      advice: >-
+        Fixed waits are the main source of flake in this suite. Prefer a
+        web-first assertion (expect(locator).toBeVisible(), toHaveValue) or
+        waitForFunction so the test tracks the app rather than the clock. Keep
+        the sleep only where you are genuinely waiting on the Electron guest
+        view to reattach.
+      path: 'desktop-app/e2e/**'
+
+    # IPC_MAIN_CHANNELS exists in common/constants.ts precisely so main and
+    # renderer cannot drift; several older handlers still use raw strings.
+    - name: raw-ipc-channel-literal
+      pattern: 'ipcMain\.(handle|on)\(\s*(''|")'
+      severity: minor
+      type: suggestion
+      message: IPC channel registered with a string literal.
+      advice: >-
+        Add the channel to IPC_MAIN_CHANNELS in common/constants.ts and
+        reference it from both sides, so a rename cannot leave the renderer
+        talking to a channel nobody handles.
+      path: 'desktop-app/src/main/**'
+
+  # Blast radius differs sharply here: common/ and store/ are imported
+  # everywhere and store/ changes touch data users already have on disk, while
+  # a mistake in a single component is contained.
+  severity_calibration:
+    enabled: true
+    high_fan_in_threshold: 8
+    escalate_high_fan_in: 1
+    escalate_risk_path: 1
+    deescalate_well_tested: 1
+    lower_confidence_well_tested: true
+    max_escalation: 2
+
+  pre_merge_checks:
+    # Recent history is predominantly Conventional Commits
+    # ("feat: Add design overlay functionality (#1460)",
+    #  "fix(webview): ignore iframe did-navigate-in-page events (#1465)"),
+    # though older entries are plain sentences. Warn rather than block.
+    title:
+      mode: warning
+      requirements: >-
+        Prefer a Conventional Commit style summary — feat:, fix:, chore:,
+        test:, refactor:, docs: — optionally scoped, e.g. "fix(webview): ...".
+        Keep it under about 72 characters and describe the change, not the
+        files touched.
+    description:
+      mode: warning
+      requirements: >-
+        Explain what changed and why. Note any user-visible behaviour change,
+        and say how it was verified — at minimum whether unit tests (yarn test)
+        and the Playwright suite (yarn test:e2e) were run. Link the issue it
+        addresses if there is one.
+    custom_checks:
+      # electron-store applies migrations by app version, so a schema change
+      # without a migration + version bump silently never reaches users.
+      - name: schema-change-ships-a-migration
+        mode: warning
+        instructions: >-
+          If this PR changes the electron-store schema in
+          desktop-app/src/store/index.ts, verify it also adds a migration in
+          desktop-app/src/store/migrations.ts under a NEW version key, and that
+          both desktop-app/package.json and desktop-app/release/app/package.json
+          are bumped to at least that version. electron-store only applies
+          migrations keyed at or below the running app version, so without the
+          bump the migration never runs. Existing migrations must not be edited
+          in place.
+      # Profiles are only isolated if every session-scoped handler is
+      # registered for partition sessions, not just the default one.
+      - name: session-handlers-cover-profiles
+        mode: warning
+        instructions: >-
+          If this PR adds or changes anything session-scoped in the main
+          process — permission handlers, webRequest hooks, cookie or storage
+          access, proxy or user-agent configuration — verify it is registered
+          through registerSessionHandlers() in
+          desktop-app/src/main/session-handlers so it applies to every profile
+          partition, not only session.defaultSession.
+
+chat:
+  auto_reply: true
+
+issues:
+  auto_summary:
+    enabled: true
+    on_edit: false
+  chat:
+    auto_reply: true

@@ -1,10 +1,13 @@
-import {BrowserWindow, ipcMain, session} from 'electron';
+import {BrowserWindow, ipcMain} from 'electron';
 import {IPC_MAIN_CHANNELS} from '../../common/constants';
+import {DEFAULT_PROFILE_ID} from '../../common/profiles';
+import {getSessionForProfile} from '../session-handlers/profile-registry';
 import store from '../../store';
 
 export interface PermissionRequestArg {
   permission: string;
   requestingOrigin: string;
+  profileId: string;
 }
 
 export interface PermissionResponseArg {
@@ -22,6 +25,7 @@ export const PERMISSION_STATE = {
 type PermissionState = (typeof PERMISSION_STATE)[keyof typeof PERMISSION_STATE];
 
 interface PersistedPermission {
+  profileId?: string;
   origin: string;
   permissions: {
     type: string;
@@ -31,48 +35,70 @@ interface PersistedPermission {
 
 type PermissionRecords = Record<string, PermissionState>;
 
+/**
+ * Permission decisions are scoped per profile: granting the camera to a site as
+ * one account must not grant it to the same site in another profile.
+ */
+type ProfilePermissions = Record<string, Record<string, PermissionRecords>>;
+
 type PermissionCallback = (permissionGranted: boolean) => void;
 
-const loadPermissions = () => {
-  const permissions = (store.get('webPermissions') as PersistedPermission[])
-    .map(({origin, permissions: permissionRecords}) => {
-      return {
-        origin,
-        permissions: permissionRecords.reduce((acc, {type, status}) => {
-          acc[type] = status;
-          return acc;
-        }, {} as PermissionRecords),
-      };
-    })
-    .reduce((acc, {origin, permissions: permissionRecords}) => {
-      acc[origin] = permissionRecords;
-      return acc;
-    }, {} as Record<string, PermissionRecords>);
+const loadPermissions = (): ProfilePermissions => {
+  return (store.get('webPermissions') as PersistedPermission[]).reduce(
+    (acc, {profileId, origin, permissions: permissionRecords}) => {
+      const profile = profileId ?? DEFAULT_PROFILE_ID;
 
-  return permissions;
+      if (acc[profile] == null) {
+        acc[profile] = {};
+      }
+
+      acc[profile][origin] = permissionRecords.reduce((records, {type, status}) => {
+        records[type] = status;
+        return records;
+      }, {} as PermissionRecords);
+
+      return acc;
+    },
+    {} as ProfilePermissions
+  );
 };
 
-const savePermissions = (permissions: Record<string, PermissionRecords>) => {
-  const persistedPermissions = Object.entries(permissions).map(([origin, permissionRecords]) => {
-    return {
+const savePermissions = (permissions: ProfilePermissions) => {
+  const persistedPermissions = Object.entries(permissions).flatMap(([profileId, origins]) =>
+    Object.entries(origins).map(([origin, permissionRecords]) => ({
+      profileId,
       origin,
       permissions: Object.entries(permissionRecords)
         .filter(([, status]) => {
           return status === PERMISSION_STATE.GRANTED || status === PERMISSION_STATE.DENIED;
         })
-        .map(([type, status]) => {
-          return {
-            type,
-            status,
-          };
-        }),
-    };
-  });
+        .map(([type, status]) => ({
+          type,
+          status,
+        })),
+    }))
+  );
   store.set('webPermissions', persistedPermissions);
 };
 
+/**
+ * Clears cached permission decisions for an origin in the session that profile
+ * uses, so a reset actually takes effect for that profile only.
+ */
+const clearOriginStorage = (profileId: string, origin: string) => {
+  getSessionForProfile(profileId)
+    .clearStorageData({
+      origin,
+      storages: [],
+    })
+    .catch((e) => {
+      // eslint-disable-next-line no-console
+      console.error('Failed to clear storage data for origin:', origin, e);
+    });
+};
+
 class PermissionsManager {
-  permissions: Record<string, PermissionRecords>;
+  permissions: ProfilePermissions;
 
   callbacks: Record<string, PermissionCallback[]> = {};
 
@@ -82,12 +108,14 @@ class PermissionsManager {
     this.mainWindow = mainWindow;
     this.permissions = loadPermissions();
     const handler = (_event: Electron.IpcMainInvokeEvent, arg: PermissionResponseArg) => {
+      const profileId = arg.permissionRequest.profileId ?? DEFAULT_PROFILE_ID;
       this.setPermissionState(
+        profileId,
         arg.permissionRequest.requestingOrigin,
         arg.permissionRequest.permission,
         arg.allow ? PERMISSION_STATE.GRANTED : PERMISSION_STATE.DENIED
       );
-      const key = `${arg.permissionRequest.requestingOrigin}-${arg.permissionRequest.permission}`;
+      const key = `${profileId}-${arg.permissionRequest.requestingOrigin}-${arg.permissionRequest.permission}`;
       const callbacks = this.callbacks[key];
 
       if (callbacks) {
@@ -101,40 +129,55 @@ class PermissionsManager {
         ipcMain.handle(PERMISSION_RESPONSE_CHANNEL, handler);
       } catch (e) {
         // eslint-disable-next-line no-console
-        // eslint-disable-next-line no-console
         console.error('Error adding listener for permission response channel', e);
       }
     }
   }
 
-  getPermissionState(origin: string, type: string): PermissionState {
-    const permissions = this.permissions[origin];
+  getProfilePermissions(profileId: string): Record<string, PermissionRecords> {
+    if (this.permissions[profileId] == null) {
+      this.permissions[profileId] = {};
+    }
+
+    return this.permissions[profileId];
+  }
+
+  getPermissionState(profileId: string, origin: string, type: string): PermissionState {
+    const permissions = this.getProfilePermissions(profileId)[origin];
     return permissions ? permissions[type] : PERMISSION_STATE.UNKNOWN;
   }
 
-  setPermissionState(origin: string, type: string, state: PermissionState) {
-    const permissions = this.permissions[origin];
+  setPermissionState(profileId: string, origin: string, type: string, state: PermissionState) {
+    const profilePermissions = this.getProfilePermissions(profileId);
+    const permissions = profilePermissions[origin];
     if (permissions) {
       permissions[type] = state;
     } else {
-      this.permissions[origin] = {
+      profilePermissions[origin] = {
         [type]: state,
       };
     }
     savePermissions(this.permissions);
 
     this.mainWindow.webContents.send(IPC_MAIN_CHANNELS.PERMISSION_UPDATED, {
+      profileId,
       origin,
       type,
       state,
     });
   }
 
-  requestPermission(origin: string, type: string, callback: PermissionCallback): void {
-    this.permissions[origin] = this.permissions[origin] || {};
-    const currentState = this.permissions[origin][type];
+  requestPermission(
+    profileId: string,
+    origin: string,
+    type: string,
+    callback: PermissionCallback
+  ): void {
+    const profilePermissions = this.getProfilePermissions(profileId);
+    profilePermissions[origin] = profilePermissions[origin] || {};
+    const currentState = profilePermissions[origin][type];
 
-    const key = `${origin}-${type}`;
+    const key = `${profileId}-${origin}-${type}`;
     let callbacks = this.callbacks[key];
     if (callbacks === undefined) {
       callbacks = [];
@@ -156,7 +199,7 @@ class PermissionsManager {
     // For PROMPT or UNKNOWN states, show permission dialog
     // Set to PROMPT state to indicate it's requesting
     if (currentState !== PERMISSION_STATE.PROMPT) {
-      this.permissions[origin][type] = PERMISSION_STATE.PROMPT;
+      profilePermissions[origin][type] = PERMISSION_STATE.PROMPT;
     }
 
     callbacks.push(callback);
@@ -166,12 +209,13 @@ class PermissionsManager {
       this.mainWindow.webContents.send(IPC_MAIN_CHANNELS.PERMISSION_REQUEST, {
         permission: type,
         requestingOrigin: origin,
+        profileId,
       });
     }
   }
 
-  getSitePermissions(origin: string) {
-    const permissions = this.permissions[origin] || {};
+  getSitePermissions(profileId: string, origin: string) {
+    const permissions = this.getProfilePermissions(profileId)[origin] || {};
     const commonPermissions = [
       {type: 'camera', displayName: 'Camera', icon: 'mdi:camera'},
       {type: 'microphone', displayName: 'Microphone', icon: 'mdi:microphone'},
@@ -197,41 +241,27 @@ class PermissionsManager {
     }));
   }
 
-  updateSitePermission(origin: string, type: string, state: PermissionState) {
+  updateSitePermission(profileId: string, origin: string, type: string, state: PermissionState) {
     // If changing to PROMPT state, clear any cached permission decisions in the session
     if (state === PERMISSION_STATE.PROMPT) {
       // Clear storage data for this origin to ensure fresh permission requests
-      session.defaultSession
-        .clearStorageData({
-          origin,
-          storages: [],
-        })
-        .catch((e) => {
-          // eslint-disable-next-line no-console
-          console.error('Failed to clear storage data for origin:', origin, e);
-        });
+      clearOriginStorage(profileId, origin);
     }
 
-    this.setPermissionState(origin, type, state);
+    this.setPermissionState(profileId, origin, type, state);
   }
 
-  clearSitePermissions(origin: string) {
-    const permissions = this.permissions[origin];
+  clearSitePermissions(profileId: string, origin: string) {
+    const profilePermissions = this.getProfilePermissions(profileId);
+    const permissions = profilePermissions[origin];
     if (permissions) {
       // Clear storage data for this origin to ensure fresh permission requests
-      session.defaultSession
-        .clearStorageData({
-          origin,
-          storages: [],
-        })
-        .catch((e) => {
-          // eslint-disable-next-line no-console
-          console.error('Failed to clear storage data for origin:', origin, e);
-        });
+      clearOriginStorage(profileId, origin);
 
       // Notify about each permission being cleared (reset to UNKNOWN)
       Object.keys(permissions).forEach((type) => {
         this.mainWindow.webContents.send(IPC_MAIN_CHANNELS.PERMISSION_UPDATED, {
+          profileId,
           origin,
           type,
           state: PERMISSION_STATE.UNKNOWN,
@@ -239,7 +269,16 @@ class PermissionsManager {
       });
     }
 
-    delete this.permissions[origin];
+    delete profilePermissions[origin];
+    savePermissions(this.permissions);
+  }
+
+  /**
+   * Drops every permission decision belonging to a profile, used when a profile
+   * is deleted or its data cleared.
+   */
+  clearProfilePermissions(profileId: string) {
+    delete this.permissions[profileId];
     savePermissions(this.permissions);
   }
 }

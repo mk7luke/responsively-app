@@ -5,6 +5,8 @@ import {PreviewSuites} from '../renderer/store/features/device-manager';
 
 import {defaultDevices, Device} from '../common/deviceList';
 
+import {DEFAULT_PROFILE, DEFAULT_PROFILE_ID, Profile} from '../common/profiles';
+
 const defaultActiveDevices = ['10008', '10013', '10015'];
 
 export const migrations = {
@@ -105,6 +107,35 @@ export const migrations = {
 
     if (legacyPreviewLayout != null) {
       store.delete('ui.previewlayout');
+    }
+  },
+  '1.18.2': (store: Store) => {
+    // Profiles: seed the default profile and scope existing permission
+    // decisions to it. Device -> profile assignments are deliberately not
+    // written: a device with no assignment already resolves to the default
+    // profile, so backfilling an identity map would be risk without effect.
+    try {
+      const profiles = store.get('profiles') as Profile[] | undefined;
+
+      if (!Array.isArray(profiles) || profiles.length === 0) {
+        store.set('profiles', [DEFAULT_PROFILE]);
+      }
+
+      const webPermissions = store.get('webPermissions') as
+        | {profileId?: string; origin: string}[]
+        | undefined;
+
+      if (Array.isArray(webPermissions) && webPermissions.length > 0) {
+        const scopedPermissions = webPermissions.map((permission) => ({
+          ...permission,
+          profileId: permission.profileId ?? DEFAULT_PROFILE_ID,
+        }));
+        store.set('webPermissions', scopedPermissions);
+      }
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.log('Migration for 1.18.2 failed', e);
+      store.set('profiles', [DEFAULT_PROFILE]);
     }
   },
 };

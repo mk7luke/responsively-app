@@ -77,6 +77,14 @@ const schema = {
                 type: 'string',
               },
             },
+            // deviceId -> profileId. A device with no entry uses the default profile.
+            deviceProfiles: {
+              type: 'object',
+              additionalProperties: {
+                type: 'string',
+              },
+              default: {},
+            },
           },
         },
         default: [
@@ -197,11 +205,41 @@ const schema = {
     },
     default: {},
   },
+  profiles: {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'string',
+        },
+        name: {
+          type: 'string',
+        },
+        color: {
+          type: 'string',
+        },
+      },
+    },
+    default: [
+      {
+        id: 'default',
+        name: 'Default',
+        color: '#64748b',
+      },
+    ],
+  },
   webPermissions: {
     type: 'array',
     items: {
       type: 'object',
       properties: {
+        // Permission decisions are scoped per profile so a grant in one
+        // profile does not leak into another.
+        profileId: {
+          type: 'string',
+          default: 'default',
+        },
         origin: {
           type: 'string',
         },
